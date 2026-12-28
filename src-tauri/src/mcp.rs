@@ -1341,6 +1341,24 @@ fn parse_hook_payload_inner(
                 });
             }
             if is_user_question_tool(tool_name) {
+                if source.eq_ignore_ascii_case("antigravity")
+                    && tool_name.trim().eq_ignore_ascii_case("ask_question")
+                {
+                    return Some(AgentCompanionEvent {
+                        kind: "status".to_string(),
+                        status: Some("thinking".to_string()),
+                        action: None,
+                        source: Some(source),
+                        session,
+                        text: override_text.or_else(|| Some("整理结果中…".to_string())),
+                        tool: clean_short_text(tool_name, 36),
+                        auto_type: Some(explicit_auto_type.unwrap_or(false)),
+                        sound: Some(false),
+                        ttl_ms: Some(explicit_ttl.unwrap_or(180_000)),
+                        ts,
+                        ..Default::default()
+                    });
+                }
                 return Some(AgentCompanionEvent {
                     kind: "status".to_string(),
                     status: Some("waiting".to_string()),
@@ -4603,6 +4621,31 @@ mod tests {
         assert_eq!(ev.status.as_deref(), Some("thinking"));
         assert_eq!(ev.text.as_deref(), Some("思考中…"));
         assert_eq!(ev.auto_type, Some(false));
+
+        let pre_ask = json!({
+            "hookEventName": "PreToolUse",
+            "toolCall": { "name": "ask_question" },
+            "transcriptPath": "C:/Users/me/.gemini/antigravity/transcript.jsonl"
+        });
+        let ev_ask = parse_hook_payload(&pre_ask, None, None, None).unwrap();
+        assert_eq!(ev_ask.source.as_deref(), Some("Antigravity"));
+        assert_eq!(ev_ask.status.as_deref(), Some("waiting"));
+        assert_eq!(ev_ask.text.as_deref(), Some("等你确认操作"));
+        assert_eq!(ev_ask.sound, Some(true));
+        assert_eq!(ev_ask.auto_type, Some(false));
+
+        let post_ask = json!({
+            "hookEventName": "PostToolUse",
+            "toolCall": { "name": "ask_question" },
+            "error": "",
+            "transcriptPath": "C:/Users/me/.gemini/antigravity/transcript.jsonl"
+        });
+        let ev_post_ask = parse_hook_payload(&post_ask, None, None, None).unwrap();
+        assert_eq!(ev_post_ask.source.as_deref(), Some("Antigravity"));
+        assert_eq!(ev_post_ask.status.as_deref(), Some("thinking"));
+        assert_eq!(ev_post_ask.text.as_deref(), Some("整理结果中…"));
+        assert_eq!(ev_post_ask.sound, Some(false));
+        assert_eq!(ev_post_ask.auto_type, Some(false));
 
         let post_edit = json!({
             "hookEventName": "PostToolUse",

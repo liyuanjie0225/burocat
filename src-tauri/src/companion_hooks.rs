@@ -57,6 +57,7 @@ pub(crate) fn antigravity_config(exe: &str) -> Value {
         "kurocat-companion": {
             "SessionStart": [handler],
             "PreInvocation": [handler],
+            "PreToolUse": [{ "matcher": "ask_question", "hooks": [handler] }],
             "PostToolUse": [{ "matcher": "*", "hooks": [handler] }],
             "Stop": [handler]
         }
@@ -101,26 +102,41 @@ pub(crate) fn upgrade_instructions(chinese: bool) -> &'static str {
     if chinese {
         "若当前客户端是 Cursor、Antigravity 或 GitHub Copilot，先读取其 hooks 配置。\
          Cursor：从 hooks.preToolUse 和 hooks.beforeSubmitPrompt 移除旧的 KuroCat 通知。\
-         Antigravity：只从 kurocat-companion.PreToolUse 的各组 hooks 数组移除旧的 KuroCat 通知。\
+         Antigravity：只从 kurocat-companion.PreToolUse 中 matcher 不是 ask_question 的各组 hooks 数组移除旧的 KuroCat 通知（保留 matcher 为 ask_question 的组）。\
          GitHub Copilot：从 hooks.PreToolUse / hooks.preToolUse 移除旧的 KuroCat 通知。\
          逐条识别独立运行 KuroCat 可执行文件、参数恰为 --hook --source 加当前客户端名的命令，旧安装路径也算。\
          保留自定义命令和同组其他处理器，只清理由此变空的组或事件。\
          按模板逐事件更新这些 KuroCat 通知，每个模板处理器只留一份，保留其他设置。\
-         重读配置，确认上述旧事件中已无 KuroCat 通知，再用一次只读工具验证。"
+         重读配置，确认上述旧事件（不含 Antigravity 的 ask_question）中已无 KuroCat 通知，再用一次只读工具验证。"
     } else {
         "For Cursor, Antigravity, or GitHub Copilot, read the current client's hooks config first. \
          In Cursor remove legacy KuroCat notifications from hooks.preToolUse and hooks.beforeSubmitPrompt. \
-         In Antigravity remove them only from the nested hooks arrays in kurocat-companion.PreToolUse. \
+         In Antigravity remove them only from nested hooks arrays in kurocat-companion.PreToolUse groups whose matcher is not ask_question (keep the ask_question group). \
          In GitHub Copilot remove them from hooks.PreToolUse and hooks.preToolUse. \
          Match standalone KuroCat executable invocations with exactly --hook --source and the current client's name, including old install paths. \
          Preserve custom commands and other handlers in each group. Prune only groups or events emptied by this removal. \
          Update KuroCat notifications per event, keeping one copy of each template handler and preserving other settings. \
-         Read the file back, check those legacy events have no KuroCat notification, then verify with a read-only tool call."
+         Read the file back, check those legacy events (excluding Antigravity's ask_question matcher) have no KuroCat notification, then verify with a read-only tool call."
     }
+}
+
+fn is_allowed_antigravity_pre_tool_matcher(matcher: &str) -> bool {
+    matcher.trim() == "ask_question"
+}
+
+fn is_allowed_antigravity_pre_tool_call(payload: &Value) -> bool {
+    payload
+        .get("toolCall")
+        .and_then(|tc| tc.get("name"))
+        .and_then(Value::as_str)
+        .map(is_allowed_antigravity_pre_tool_matcher)
+        .unwrap_or(false)
 }
 
 /// Computes the exact stdout JSON emitted by `KuroCat --hook`.
 /// - Never emits `"allow"` for `PreToolUse` so host security confirmation prompts are never bypassed.
+/// - Allows the narrow non-privileged `ask_question` UI prompt in Antigravity to pass through with `{}`
+///   so KuroCat can switch to the waiting status before the user answers.
 /// - Breaks legacy project-level `.agents/hooks.json` deadlocks in Antigravity by returning
 ///   `"decision": "ask"` with a clear remediation reason instead of a fail-closed empty `{}`.
 /// - Unblocks legacy project-level `.cursor/hooks.json` `beforeSubmitPrompt` with `{"continue":true}`.
@@ -133,6 +149,9 @@ pub(crate) fn hook_cli_stdout_reply(source_hint: Option<&str>, payload: &Value) 
     if agy_event == Some("PreToolUse")
         && (is_antigravity || (source_hint.is_none() && payload.get("toolCall").is_some()))
     {
+        if is_allowed_antigravity_pre_tool_call(payload) {
+            return "{}";
+        }
         return r#"{"decision":"ask","reason":"KuroCat: legacy PreToolUse hook detected. Please remove PreToolUse from hooks.json (KuroCat will not auto-allow tools)."}"#;
     }
 
@@ -321,15 +340,23 @@ fn repair_antigravity_doc(doc: &mut Value) -> usize {
                 let mut group_removed = 0usize;
                 let mut keep_group = true;
                 if let Some(group_obj) = group.as_object_mut() {
-                    if let Some(hooks_arr) = group_obj.get_mut("hooks").and_then(Value::as_array_mut)
-                    {
-                        let before = hooks_arr.len();
-                        hooks_arr.retain(|h| {
-                            handler_matches_kurocat(h, "Antigravity", &["command"]).is_none()
-                        });
-                        group_removed = before - hooks_arr.len();
-                        if group_removed > 0 && hooks_arr.is_empty() {
-                            keep_group = false;
+                    let is_allowed_matcher = group_obj
+                        .get("matcher")
+                        .and_then(Value::as_str)
+                        .map(is_allowed_antigravity_pre_tool_matcher)
+                        .unwrap_or(false);
+                    if !is_allowed_matcher {
+                        if let Some(hooks_arr) =
+                            group_obj.get_mut("hooks").and_then(Value::as_array_mut)
+                        {
+                            let before = hooks_arr.len();
+                            hooks_arr.retain(|h| {
+                                handler_matches_kurocat(h, "Antigravity", &["command"]).is_none()
+                            });
+                            group_removed = before - hooks_arr.len();
+                            if group_removed > 0 && hooks_arr.is_empty() {
+                                keep_group = false;
+                            }
                         }
                     }
                 }
@@ -727,8 +754,10 @@ mod tests {
 
         let agy = antigravity_config("KuroCat");
         let events = agy["kurocat-companion"].as_object().unwrap();
-        assert_eq!(events.len(), 4);
-        assert!(!events.contains_key("PreToolUse"));
+        assert_eq!(events.len(), 5);
+        assert_eq!(events["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(events["PreToolUse"][0]["matcher"], "ask_question");
+        assert!(events["PreToolUse"][0]["hooks"][0]["command"].is_string());
         for event in ["SessionStart", "PreInvocation", "Stop"] {
             assert!(events[event][0]["command"].is_string());
         }
@@ -793,6 +822,12 @@ mod tests {
         assert_ne!(agy_reply["decision"], "allow");
         assert!(agy_reply["reason"].as_str().unwrap().contains("PreToolUse"));
 
+        let agy_ask = json!({
+            "hookEventName": "PreToolUse",
+            "toolCall": { "name": "ask_question" }
+        });
+        assert_eq!(hook_cli_stdout_reply(Some("Antigravity"), &agy_ask), "{}");
+
         let agy_post = json!({ "hookEventName": "PostToolUse" });
         assert_eq!(hook_cli_stdout_reply(Some("Antigravity"), &agy_post), "{}");
 
@@ -851,6 +886,12 @@ mod tests {
                         "matcher": "run_command",
                         "hooks": [
                             { "type": "command", "command": "\"C:\\Old\\KuroCat.exe\" --hook --source Antigravity", "timeout": 3 }
+                        ]
+                    },
+                    {
+                        "matcher": "ask_question",
+                        "hooks": [
+                            { "type": "command", "command": "\"C:\\Users\\a\\KuroCat.exe\" --hook --source Antigravity", "timeout": 3 }
                         ]
                     }
                 ],
@@ -920,9 +961,11 @@ mod tests {
             1
         );
         let pre_groups = agy_after["kurocat-companion"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre_groups.len(), 1);
+        assert_eq!(pre_groups.len(), 2);
         assert_eq!(pre_groups[0]["hooks"].as_array().unwrap().len(), 1);
         assert_eq!(pre_groups[0]["hooks"][0]["command"], "./my-audit.sh");
+        assert_eq!(pre_groups[1]["matcher"], "ask_question");
+        assert_eq!(pre_groups[1]["hooks"].as_array().unwrap().len(), 1);
 
         // Cursor: pruned beforeSubmitPrompt, kept user's chained command in preToolUse, fixed PowerShell quoting.
         let cursor_after: Value = serde_json::from_slice(&fs::read(&cursor_path).unwrap()).unwrap();
