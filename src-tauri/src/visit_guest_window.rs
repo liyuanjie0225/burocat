@@ -2375,7 +2375,7 @@ fn run_macos_guest_native_drag(app: AppHandle) -> Result<Option<VisitGuestDockIn
                 crate::macos_window::set_window_origin_for_window(&win, nx, ny);
             }
 
-            let cur_preview = compute_preview(last_x, last_y, win_w, win_h, top_pad_phys);
+            let cur_preview = compute_preview(last_x, last_y);
             let preview_changed = cur_preview != last_preview;
             if preview_changed {
                 last_preview = cur_preview;

@@ -1098,10 +1098,10 @@ pub fn set_pet_visible(app: &AppHandle, visible: bool) {
         v
     };
     #[cfg(target_os = "macos")]
-    let yield_on_fullscreen = {
+    let (on_top, yield_on_fullscreen) = {
         let state = app.state::<AppState>();
         let s = state.settings.lock().unwrap();
-        s.yield_on_fullscreen
+        (s.always_on_top, s.yield_on_fullscreen)
     };
     #[cfg(target_os = "linux")]
     let saved_position = {
